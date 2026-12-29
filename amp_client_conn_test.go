@@ -45,39 +45,49 @@ func TestAMPClientConn_ReadWrite(t *testing.T) {
 	require.NoError(t, err)
 
 	successfulMessage := "hello"
-	successHTTPResponse := &http.Response{
-		StatusCode: http.StatusOK,
-		Body:       io.NopCloser(bytes.NewReader(armorData(t, []byte(successfulMessage)))),
+	// Each case gets its own serialized response: a shared buffer would be
+	// drained by one case's armor decoder goroutine while the next case reads.
+	response := func(status int, header http.Header) *bytes.Buffer {
+		t.Helper()
+		resp := &http.Response{
+			StatusCode: status,
+			ProtoMajor: 1,
+			ProtoMinor: 1,
+			Header:     header,
+			Body:       io.NopCloser(bytes.NewReader(armorData(t, []byte(successfulMessage)))),
+		}
+		buf := new(bytes.Buffer)
+		require.NoError(t, resp.Write(buf))
+		return buf
 	}
-	successfulResponse := new(bytes.Buffer)
-	require.NoError(t, successHTTPResponse.Write(successfulResponse))
 
 	tests := []struct {
-		name      string
-		fronts    []string
-		readBuf   []byte
-		wantRead  string
-		wantWrite bool
-		wantErr   bool
+		name     string
+		response *bytes.Buffer
+		wantRead string
+		wantErr  error
 	}{
 		{
 			name:     "OK response",
+			response: response(http.StatusOK, nil),
 			wantRead: successfulMessage,
 		},
 		{
-			name:    "Non-OK response",
-			wantErr: true,
+			name:     "Non-OK response",
+			response: response(http.StatusNotFound, nil),
+			wantErr:  errUnexpectedBrokerError,
 		},
 		{
-			name:    "Location header set",
-			wantErr: true,
+			name:     "Location header set",
+			response: response(http.StatusOK, http.Header{"Location": {"https://origin.example.com/"}}),
+			wantErr:  errUnexpectedBrokerError,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			conn := &mockConn{
-				reader: successfulResponse,
+				reader: tt.response,
 				writer: new(bytes.Buffer),
 			}
 			c := &ampClientConn{
@@ -93,8 +103,8 @@ func TestAMPClientConn_ReadWrite(t *testing.T) {
 			// Read
 			buf := make([]byte, 10)
 			n, err = c.Read(buf)
-			if tt.wantErr {
-				assert.Error(t, err)
+			if tt.wantErr != nil {
+				assert.ErrorIs(t, err, tt.wantErr)
 				return
 			}
 
