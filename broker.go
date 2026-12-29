@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -28,6 +29,7 @@ import (
 
 type broker struct {
 	privateKeys []*rsa.PrivateKey
+	allowed     allowlist
 	client      *http.Client
 }
 
@@ -35,26 +37,98 @@ type Broker interface {
 	Handle(http.ResponseWriter, *http.Request)
 }
 
-// NewBroker creates a new Broker instance that decrypts client requests with
-// privateKeys and forwards them with client, or with a default client with a
-// 60s timeout if client is nil.
-//
-// The keys are tried in order, so put the current key first. A retired key
-// kept at the end keeps clients that still encrypt to its public key working
-// until they pick up the new one.
-func NewBroker(privateKeys []*rsa.PrivateKey, client *http.Client) Broker {
-	if client == nil {
-		client = &http.Client{
-			Transport: http.DefaultTransport,
-			Timeout:   60 * time.Second,
+// BrokerConfig configures a Broker.
+type BrokerConfig struct {
+	// PrivateKeys decrypt client requests and are tried in order, so put the
+	// current key first. A retired key kept at the end keeps clients that
+	// still encrypt to its public key working until they pick up the new one.
+	PrivateKeys []*rsa.PrivateKey
+	// Allowlist lists the upstream origins the broker forwards to, each as
+	// scheme://host or scheme://host:port with scheme http or https. Requests
+	// and redirects to anything else are refused. Whatever the allowlist says,
+	// the broker never connects to loopback, link-local, private, CGNAT,
+	// multicast or other non-public addresses, checked on the resolved IP.
+	Allowlist []string
+	// Timeout bounds each forwarded request, redirects included. Zero means 60s.
+	Timeout time.Duration
+	// WrapTransport, if set, wraps the broker's transport, for example to add
+	// tracing. The wrapper must send requests through the transport it is given.
+	WrapTransport func(http.RoundTripper) http.RoundTripper
+}
+
+// NewBroker creates a Broker that decrypts client requests with
+// cfg.PrivateKeys and forwards them only to the origins in cfg.Allowlist.
+func NewBroker(cfg BrokerConfig) (Broker, error) {
+	dialer := &net.Dialer{
+		Timeout:   dialTimeout,
+		KeepAlive: 30 * time.Second,
+		Control:   refuseBlockedSocket,
+	}
+	return newBroker(cfg, net.DefaultResolver, dialer.DialContext)
+}
+
+// dialTimeout bounds resolving an upstream and connecting to it.
+const dialTimeout = 30 * time.Second
+
+func newBroker(cfg BrokerConfig, res resolver, dial contextDialer) (*broker, error) {
+	if len(cfg.PrivateKeys) == 0 {
+		return nil, errors.New("no private keys")
+	}
+	for i, key := range cfg.PrivateKeys {
+		if key == nil {
+			return nil, fmt.Errorf("private key %d is nil", i)
+		}
+	}
+	allowed, err := parseAllowlist(cfg.Allowlist)
+	if err != nil {
+		return nil, err
+	}
+	timeout := cfg.Timeout
+	switch {
+	case timeout < 0:
+		return nil, fmt.Errorf("negative timeout %v", timeout)
+	case timeout == 0:
+		timeout = 60 * time.Second
+	}
+
+	// Proxy stays nil: an HTTPS_PROXY in the environment would move the
+	// connection to the proxy and out of reach of the dial-time checks.
+	var transport http.RoundTripper = &http.Transport{
+		DialContext:           (&guardedDialer{resolver: res, dial: dial, timeout: dialTimeout}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          100,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: time.Second,
+	}
+	if cfg.WrapTransport != nil {
+		// A nil result would make http.Client fall back to
+		// http.DefaultTransport, which has none of the checks above.
+		if transport = cfg.WrapTransport(transport); transport == nil {
+			return nil, errors.New("WrapTransport returned nil")
 		}
 	}
 	return &broker{
 		// Copy the keys so that a caller reusing its slice can't change
 		// them under in-flight requests.
-		privateKeys: slices.Clone(privateKeys),
-		client:      client,
-	}
+		privateKeys: slices.Clone(cfg.PrivateKeys),
+		allowed:     allowed,
+		client: &http.Client{
+			Transport: transport,
+			Timeout:   timeout,
+			// Follow redirects only between allowlisted origins. A redirect
+			// anywhere else goes back to the client as is.
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if !allowed.allows(req.URL) {
+					return http.ErrUseLastResponse
+				}
+				if len(via) >= 10 {
+					return errors.New("stopped after 10 redirects")
+				}
+				return nil
+			},
+		},
+	}, nil
 }
 
 // Handle processes incoming HTTP requests for the AMP client offers.
@@ -83,16 +157,29 @@ func (b broker) Handle(w http.ResponseWriter, r *http.Request) {
 
 	req, err := http.NewRequestWithContext(ctx, ampRequest.ClientRequest.Method, ampRequest.ClientRequest.URL, clientPayloadReader)
 	if err != nil {
-		slog.ErrorContext(ctx, "error creating request", slog.Any("error", err))
+		err = withoutURL(err)
+		slog.WarnContext(ctx, "error creating request", slog.Any("error", err))
 		span.RecordError(err)
-		w.WriteHeader(http.StatusInternalServerError)
+		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	req.Header = ampRequest.ClientRequest.Headers
+	if !b.allowed.allows(req.URL) {
+		slog.WarnContext(ctx, "refusing request to upstream outside the allowlist", slog.String("url", logURL(req.URL)))
+		span.RecordError(errForbiddenTarget)
+		w.WriteHeader(http.StatusForbidden)
+		return
+	}
+	req.Header = sanitizeHeaders(ampRequest.ClientRequest.Headers)
 	serverResponse, err := b.client.Do(req)
 	if err != nil {
-		slog.ErrorContext(ctx, "error making request to server", slog.Any("error", err), slog.String("url", ampRequest.ClientRequest.URL))
+		err = withoutURL(err)
 		span.RecordError(err)
+		if errors.Is(err, errForbiddenTarget) {
+			slog.WarnContext(ctx, "refusing request to forbidden upstream address", slog.Any("error", err), slog.String("url", logURL(req.URL)))
+			w.WriteHeader(http.StatusForbidden)
+			return
+		}
+		slog.ErrorContext(ctx, "error making request to server", slog.Any("error", err), slog.String("url", logURL(req.URL)))
 		w.WriteHeader(http.StatusBadGateway)
 		return
 	}
@@ -129,6 +216,22 @@ func (b broker) Handle(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
+// logURL returns u without userinfo, query or fragment, which can carry
+// credentials and tokens that don't belong in logs.
+func logURL(u *url.URL) string {
+	return (&url.URL{Scheme: u.Scheme, Host: u.Host, Path: u.Path}).String()
+}
+
+// withoutURL strips the *url.Error wrapper, whose message repeats the whole
+// request URL, query included.
+func withoutURL(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) {
+		return ue.Err
+	}
+	return err
+}
+
 func handleTrace(ctx context.Context, ampRequest *AMPRequest, clientPayloadReaderLen int) trace.Span {
 	span := trace.SpanFromContext(ctx)
 
@@ -148,7 +251,7 @@ func handleTrace(ctx context.Context, ampRequest *AMPRequest, clientPayloadReade
 	)
 	parsedURL, err := url.Parse(ampRequest.ClientRequest.URL)
 	if err != nil {
-		slog.WarnContext(ctx, "failed to parse client URL", slog.Any("error", err))
+		slog.WarnContext(ctx, "failed to parse client URL", slog.Any("error", withoutURL(err)))
 	} else {
 		span.SetAttributes(
 			semconv.ServerAddress(parsedURL.Hostname()),
