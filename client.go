@@ -180,6 +180,7 @@ type AMPRequest struct {
 	key                  []byte        `json:"-"`
 	nonce                []byte        `json:"-"`
 	aead                 cipher.AEAD   `json:"-"`
+	keyIndex             int           // index of the broker key that decrypted the request
 }
 
 type HTTPResponse struct {

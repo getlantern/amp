@@ -144,7 +144,7 @@ func TestRoundTripper_RoundTrip(t *testing.T) {
 					assert.Equal(t, "GET", r.Method)
 
 					path := strings.TrimPrefix(r.URL.Path, "/amp/client/")
-					ampRequest, err := getPayload(path, privateKey)
+					ampRequest, err := getPayload(path, []*rsa.PrivateKey{privateKey})
 					require.NoError(t, err)
 					req, err := http.NewRequest(ampRequest.ClientRequest.Method, ampRequest.ClientRequest.URL, bytes.NewReader(ampRequest.ClientRequest.Body))
 					require.NoError(t, err)

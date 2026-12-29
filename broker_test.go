@@ -2,6 +2,7 @@ package amp
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/rsa"
 	"io"
@@ -9,10 +10,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func newTestKeyPair(t *testing.T) (*rsa.PrivateKey, *rsa.PublicKey) {
@@ -24,7 +29,7 @@ func newTestKeyPair(t *testing.T) (*rsa.PrivateKey, *rsa.PublicKey) {
 
 func TestBroker_Handle_Integration(t *testing.T) {
 	priv, pub := newTestKeyPair(t)
-	broker := NewBroker(priv, nil)
+	broker := NewBroker([]*rsa.PrivateKey{priv}, nil)
 
 	// Start test HTTP server for the broker to forward requests to
 	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -124,9 +129,118 @@ func TestBroker_Handle_Integration(t *testing.T) {
 	}
 }
 
+func TestBroker_Handle_AcceptsRetiredKey(t *testing.T) {
+	current, _ := newTestKeyPair(t)
+	retired, retiredPub := newTestKeyPair(t)
+	broker := NewBroker([]*rsa.PrivateKey{current, retired}, nil)
+
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer backend.Close()
+	brokerSrv := httptest.NewServer(http.HandlerFunc(broker.Handle))
+	defer brokerSrv.Close()
+	brokerURL, err := url.Parse(brokerSrv.URL)
+	require.NoError(t, err)
+
+	client, err := NewClient(brokerURL, nil, []string{""}, http.DefaultTransport, retiredPub, func(network string, _ string) (net.Conn, error) {
+		return net.Dial(network, brokerURL.Host)
+	})
+	require.NoError(t, err)
+	req, err := http.NewRequest(http.MethodGet, backend.URL+"/user-data", http.NoBody)
+	require.NoError(t, err)
+	rt, err := client.RoundTripper()
+	require.NoError(t, err)
+	resp, err := rt.RoundTrip(req)
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	assert.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, "ok", string(body))
+}
+
+// recordingSpan keeps the attributes set on it.
+type recordingSpan struct {
+	trace.Span
+	attrs []attribute.KeyValue
+}
+
+func (s *recordingSpan) SetAttributes(kv ...attribute.KeyValue) { s.attrs = append(s.attrs, kv...) }
+
+// TestGetPayload_TriesKeysInOrder checks which key decrypts a request and
+// that the amp.key_index span attribute reports it.
+func TestGetPayload_TriesKeysInOrder(t *testing.T) {
+	current, currentPub := newTestKeyPair(t)
+	retired, retiredPub := newTestKeyPair(t)
+	_, otherPub := newTestKeyPair(t)
+	// current appears twice: the first matching key must win.
+	keys := []*rsa.PrivateKey{current, retired, current}
+
+	tests := []struct {
+		name      string
+		clientKey *rsa.PublicKey
+		wantIndex int64
+		wantErr   bool
+	}{
+		{name: "current key", clientKey: currentPub, wantIndex: 0},
+		{name: "retired key", clientKey: retiredPub, wantIndex: 1},
+		{name: "unknown key", clientKey: otherPub, wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			// Capture the encoded request the client sends, then decode it.
+			paths := make(chan string, 1)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				paths <- strings.TrimPrefix(r.URL.Path, "/amp/client/")
+				w.WriteHeader(http.StatusTeapot)
+			}))
+			defer srv.Close()
+			srvURL, err := url.Parse(srv.URL)
+			require.NoError(t, err)
+			client, err := NewClient(srvURL, nil, []string{""}, http.DefaultTransport, tc.clientKey, func(network string, _ string) (net.Conn, error) {
+				return net.Dial(network, srvURL.Host)
+			})
+			require.NoError(t, err)
+			rt, err := client.RoundTripper()
+			require.NoError(t, err)
+			req, err := http.NewRequest(http.MethodGet, "https://api.example/user-data", http.NoBody)
+			require.NoError(t, err)
+			_, err = rt.RoundTrip(req)
+			require.ErrorIs(t, err, errUnexpectedBrokerError, "the capturing server answers 418")
+
+			var path string
+			select {
+			case path = <-paths:
+			case <-time.After(5 * time.Second):
+				t.Fatal("the client sent no request")
+			}
+			ampRequest, err := getPayload(path, keys)
+			if tc.wantErr {
+				assert.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, "https://api.example/user-data", ampRequest.ClientRequest.URL)
+
+			span := &recordingSpan{Span: trace.SpanFromContext(context.Background())}
+			handleTrace(trace.ContextWithSpan(context.Background(), span), ampRequest, 0)
+			var gotIndex *int64
+			for _, kv := range span.attrs {
+				if kv.Key == "amp.key_index" {
+					v := kv.Value.AsInt64()
+					gotIndex = &v
+				}
+			}
+			require.NotNil(t, gotIndex, "amp.key_index not set")
+			assert.Equal(t, tc.wantIndex, *gotIndex)
+		})
+	}
+}
+
 func TestBroker_Handle_InvalidPath(t *testing.T) {
 	priv, _ := newTestKeyPair(t)
-	broker := NewBroker(priv, nil)
+	broker := NewBroker([]*rsa.PrivateKey{priv}, nil)
 	req := httptest.NewRequest("GET", "/amp/invalidprefix/foobar", nil)
 	w := httptest.NewRecorder()
 	broker.Handle(w, req)

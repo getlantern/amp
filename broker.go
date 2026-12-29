@@ -7,16 +7,19 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
 	"gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/snowflake/v2/common/amp"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/propagation"
 	semconv "go.opentelemetry.io/otel/semconv/v1.37.0"
 	"go.opentelemetry.io/otel/trace"
@@ -24,17 +27,22 @@ import (
 )
 
 type broker struct {
-	privateKey *rsa.PrivateKey
-	client     *http.Client
+	privateKeys []*rsa.PrivateKey
+	client      *http.Client
 }
 
 type Broker interface {
 	Handle(http.ResponseWriter, *http.Request)
 }
 
-// NewBroker creates a new Broker instance with the specified client timeout,
-// private key for decrypting client requests, and an optional HTTP client.
-func NewBroker(privateKey *rsa.PrivateKey, client *http.Client) Broker {
+// NewBroker creates a new Broker instance that decrypts client requests with
+// privateKeys and forwards them with client, or with a default client with a
+// 60s timeout if client is nil.
+//
+// The keys are tried in order, so put the current key first. A retired key
+// kept at the end keeps clients that still encrypt to its public key working
+// until they pick up the new one.
+func NewBroker(privateKeys []*rsa.PrivateKey, client *http.Client) Broker {
 	if client == nil {
 		client = &http.Client{
 			Transport: http.DefaultTransport,
@@ -42,8 +50,10 @@ func NewBroker(privateKey *rsa.PrivateKey, client *http.Client) Broker {
 		}
 	}
 	return &broker{
-		privateKey: privateKey,
-		client:     client,
+		// Copy the keys so that a caller reusing its slice can't change
+		// them under in-flight requests.
+		privateKeys: slices.Clone(privateKeys),
+		client:      client,
 	}
 }
 
@@ -62,7 +72,7 @@ func (b broker) Handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ampRequest, err := getPayload(path, b.privateKey)
+	ampRequest, err := getPayload(path, b.privateKeys)
 	if err != nil {
 		slog.WarnContext(ctx, "failed to read payload", slog.Any("error", err), slog.String("path", path))
 		w.WriteHeader(http.StatusBadRequest)
@@ -131,6 +141,10 @@ func handleTrace(ctx context.Context, ampRequest *AMPRequest, clientPayloadReade
 	span.SetAttributes(
 		semconv.HTTPRequestMethodOriginal(ampRequest.ClientRequest.Method),
 		semconv.HTTPRequestBodySize(clientPayloadReaderLen),
+		// Which of the broker's keys decrypted the request; during a key
+		// rotation, requests with a non-zero index come from clients still on
+		// a retired key.
+		attribute.Int("amp.key_index", ampRequest.keyIndex),
 	)
 	parsedURL, err := url.Parse(ampRequest.ClientRequest.URL)
 	if err != nil {
@@ -145,7 +159,7 @@ func handleTrace(ctx context.Context, ampRequest *AMPRequest, clientPayloadReade
 	return span
 }
 
-func getPayload(path string, privateKey *rsa.PrivateKey) (*AMPRequest, error) {
+func getPayload(path string, privateKeys []*rsa.PrivateKey) (*AMPRequest, error) {
 	ampRequestPayload, err := amp.DecodePath(path)
 	if err != nil {
 		return nil, fmt.Errorf("failed to decode amp path: %w", err)
@@ -170,7 +184,14 @@ func getPayload(path string, privateKey *rsa.PrivateKey) (*AMPRequest, error) {
 		return nil, err
 	}
 
-	ampRequest.key, err = rsa.DecryptOAEP(sha256.New(), nil, privateKey, encryptedKey, nil)
+	err = errors.New("no private keys")
+	for i, privateKey := range privateKeys {
+		ampRequest.key, err = rsa.DecryptOAEP(sha256.New(), nil, privateKey, encryptedKey, nil)
+		if err == nil {
+			ampRequest.keyIndex = i
+			break
+		}
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to decrypt payload: %w", err)
 	}
